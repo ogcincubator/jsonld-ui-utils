@@ -108,8 +108,11 @@ function parseTurtle(text: string, baseIRI: string, contentType: string): Promis
 }
 
 async function parseJsonLd(text: string, baseIRI: string): Promise<N3.Store> {
-  const jsonldMod = await import('jsonld') as any;
-  if (!jsonldMod) {
+  // The IIFE build shims 'jsonld' as a module whose default export is window.jsonld, and
+  // CJS interop can also wrap it, so the API may be on the namespace or on its default.
+  const jsonldImport = await import('jsonld') as any;
+  const jsonldMod = typeof jsonldImport?.toRDF === 'function' ? jsonldImport : jsonldImport?.default;
+  if (typeof jsonldMod?.toRDF !== 'function') {
     throw new Error('jsonld peer dependency is not available');
   }
   const doc = JSON.parse(text);
@@ -147,14 +150,16 @@ const fetchAndParse = async (fetchFn: () => Promise<Response>, baseIRI: string):
   const contentType = response.headers.get('content-type')?.split(';')[0].trim() || 'text/turtle';
   const text = await response.text();
   try {
+    // Await each parse so that a parse failure is caught here and the caller moves on to
+    // the next fallback (RAINBOW, SPARQL) instead of failing the whole lookup.
     if (N3_CONTENT_TYPES.has(contentType)) {
-      return parseTurtle(text, baseIRI, contentType);
+      return await parseTurtle(text, baseIRI, contentType);
     }
     if (contentType === 'application/ld+json') {
-      return parseJsonLd(text, baseIRI);
+      return await parseJsonLd(text, baseIRI);
     }
     if (contentType === 'application/rdf+xml') {
-      return parseRdfXml(text, baseIRI);
+      return await parseRdfXml(text, baseIRI);
     }
   } catch {
   }
