@@ -177,20 +177,13 @@ export async function createJsonLDGeoJSONLayer(L: any, data: any, options: JsonL
     ...geoJSONOptions
   } = options;
 
-  let geoData = data;
   const crsInfo = coordRefSysOverride
     ? detectCrs({coordRefSys: coordRefSysOverride})
     : detectCrs(data);
 
-  if (crsInfo !== null) {
-    const proj4Instance = proj4Override ?? proj4Lib;
-    if (!proj4Instance) {
-      throw new Error(
-        'proj4js is required for CRS transformation — include it via <script src="..."> or install it as a dependency'
-      );
-    }
-    geoData = await transformFeatureCollection(data, crsInfo, proj4Instance);
-  }
+  // Always go through the per-feature path: features may declare their own CRS even when
+  // the collection declares none. proj4 is only required if something has to be reprojected.
+  const geoData = await transformFeatureCollection(data, crsInfo, proj4Override ?? proj4Lib);
 
   const crsAttributionText =
     crsAttribution && crsInfo !== null

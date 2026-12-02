@@ -26,49 +26,83 @@ function isWgs84(uri: string): boolean {
   return /\/OGC\/[^/]+\/CRS84h?$/i.test(uri) || /urn:ogc:def:crs:OGC:[^:]*:CRS84h?$/i.test(uri);
 }
 
-function parseSingleCrs(value: unknown): CrsInfo | null {
+/** Marks a CRS that was explicitly declared as WGS84 (e.g. OGC CRS84), as opposed to none declared. */
+const WGS84 = 'WGS84' as const;
+
+/**
+ * What an object declares about its CRS:
+ *   - `undefined`: nothing (usable) declared
+ *   - `WGS84`: explicitly WGS84, no transform needed
+ *   - `CrsInfo`: a CRS that has to be transformed to WGS84
+ */
+type DeclaredCrs = CrsInfo | typeof WGS84 | undefined;
+
+function isProjected(crs: DeclaredCrs): crs is CrsInfo {
+  return crs !== undefined && crs !== WGS84;
+}
+
+function parseCrsUri(uri: string, epoch?: number): DeclaredCrs {
+  if (isWgs84(uri)) return WGS84;
+  const code = extractEpsgCode(uri);
+  if (code === null) return undefined;
+  return epoch !== undefined ? {epsgCode: code, epoch} : {epsgCode: code};
+}
+
+function parseSingleCrs(value: unknown): DeclaredCrs {
   if (typeof value === 'string') {
-    if (isWgs84(value)) return null;
-    const code = extractEpsgCode(value);
-    return code !== null ? {epsgCode: code} : null;
+    return parseCrsUri(value);
   }
   if (value !== null && typeof value === 'object') {
     const obj = value as Record<string, unknown>;
     if (obj['type'] === 'Reference' && typeof obj['href'] === 'string') {
-      if (isWgs84(obj['href'])) return null;
-      const code = extractEpsgCode(obj['href']);
-      if (code === null) return null;
-      return {
-        epsgCode: code,
-        epoch: typeof obj['epoch'] === 'number' ? obj['epoch'] : undefined,
-      };
+      return parseCrsUri(obj['href'], typeof obj['epoch'] === 'number' ? obj['epoch'] : undefined);
     }
   }
-  return null;
+  return undefined;
 }
 
-function parseCoordRefSys(coordRefSys: unknown): CrsInfo | null {
+/** For a compound CRS, the first projected component wins; otherwise WGS84 if any component is WGS84. */
+function parseCoordRefSys(coordRefSys: unknown): DeclaredCrs {
   if (Array.isArray(coordRefSys)) {
+    let result: DeclaredCrs = undefined;
     for (const item of coordRefSys) {
-      const result = parseSingleCrs(item);
-      if (result !== null) return result;
+      const parsed = parseSingleCrs(item);
+      if (isProjected(parsed)) return parsed;
+      result ??= parsed;
     }
-    return null;
+    return result;
   }
   return parseSingleCrs(coordRefSys);
 }
 
-function parseLegacyCrs(crs: unknown): CrsInfo | null {
-  if (!crs || typeof crs !== 'object') return null;
+function parseLegacyCrs(crs: unknown): DeclaredCrs {
+  if (!crs || typeof crs !== 'object') return undefined;
   const obj = crs as Record<string, unknown>;
-  if (obj['type'] !== 'name') return null;
+  if (obj['type'] !== 'name') return undefined;
   const props = obj['properties'];
-  if (!props || typeof props !== 'object') return null;
+  if (!props || typeof props !== 'object') return undefined;
   const name = (props as Record<string, unknown>)['name'];
-  if (typeof name !== 'string') return null;
-  if (isWgs84(name)) return null;
-  const code = extractEpsgCode(name);
-  return code !== null ? {epsgCode: code} : null;
+  if (typeof name !== 'string') return undefined;
+  return parseCrsUri(name);
+}
+
+/**
+ * Like {@link detectCrs}, but tells "explicitly WGS84" apart from "nothing declared",
+ * which matters when a feature overrides its collection's CRS.
+ */
+function declaredCrs(data: unknown): DeclaredCrs {
+  if (!data || typeof data !== 'object') return undefined;
+  const obj = data as Record<string, unknown>;
+
+  if ('coordRefSys' in obj) {
+    const result = parseCoordRefSys(obj['coordRefSys']);
+    if (result !== undefined) return result;
+  }
+  if ('crs' in obj) {
+    const result = parseLegacyCrs(obj['crs']);
+    if (result !== undefined) return result;
+  }
+  return undefined;
 }
 
 /**
@@ -86,11 +120,11 @@ export function detectCrs(data: unknown): CrsInfo | null {
 
   if ('coordRefSys' in obj) {
     const result = parseCoordRefSys(obj['coordRefSys']);
-    if (result !== null) return result;
+    if (isProjected(result)) return result;
   }
   if ('crs' in obj) {
     const result = parseLegacyCrs(obj['crs']);
-    if (result !== null) return result;
+    if (isProjected(result)) return result;
   }
   return null;
 }
@@ -186,24 +220,51 @@ const GEOJSON_GEOMETRY_TYPES = new Set([
  *     allow this, but it is accepted leniently for data that misuses `coordRefSys`.
  *
  * Per the JSON-FG scoping rules, individual features may carry their own `coordRefSys`
- * that overrides the collection-level one. `place` is never modified.
+ * that overrides the collection-level one, including an explicit CRS84. A `collectionCrs`
+ * of null means the collection declares no CRS (or WGS84): its features default to CRS84.
+ * `place` is never modified.
+ *
+ * proj4 is only needed, and only required, when some feature actually has to be reprojected.
  */
 export async function transformFeatureCollection(
   data: any,
-  collectionCrs: CrsInfo,
+  collectionCrs: CrsInfo | null,
   proj4Instance: any,
 ): Promise<any> {
   // Created on first use, so that a collection whose geometries are all WGS84
   // already does not trigger a projection lookup (and possibly an epsg.io fetch).
   let collectionConverter: Promise<any> | undefined;
 
-  const converterFor = (feature: any): Promise<any> => {
-    const featureCrs = detectCrs(feature);
-    if (featureCrs !== null && featureCrs.epsgCode !== collectionCrs.epsgCode) {
-      return getProjectionConverter(featureCrs, proj4Instance);
+  const converterOf = (crs: CrsInfo): Promise<any> => {
+    if (!proj4Instance) {
+      throw new Error(
+        'proj4js is required for CRS transformation — include it via <script src="..."> or install it as a dependency'
+      );
     }
-    collectionConverter ??= getProjectionConverter(collectionCrs, proj4Instance);
-    return collectionConverter;
+    if (crs === collectionCrs) {
+      collectionConverter ??= getProjectionConverter(crs, proj4Instance);
+      return collectionConverter;
+    }
+    return getProjectionConverter(crs, proj4Instance);
+  };
+
+  /** The converter for this feature's coordinates, or null when they are already WGS84. */
+  const converterFor = async (feature: any): Promise<any> => {
+    const own = declaredCrs(feature);
+    let crs: CrsInfo | null;
+    if (own === WGS84) {
+      crs = null;
+    } else if (own !== undefined && own.epsgCode !== collectionCrs?.epsgCode) {
+      crs = own;
+    } else {
+      crs = collectionCrs;
+    }
+    return crs === null ? null : converterOf(crs);
+  };
+
+  const toWgs84 = async (feature: any, coordinates: any): Promise<any> => {
+    const converter = await converterFor(feature);
+    return converter === null ? coordinates : transformGeometry(coordinates, converter);
   };
 
   const transformFeature = async (feature: any): Promise<any> => {
@@ -217,12 +278,13 @@ export async function transformFeatureCollection(
       if (!GEOJSON_GEOMETRY_TYPES.has(feature.place.type)) {
         return feature;
       }
-      return {...feature, geometry: transformGeometry(feature.place, await converterFor(feature))};
+      return {...feature, geometry: await toWgs84(feature, feature.place)};
     }
     if (!hasGeometry) {
       return feature;
     }
-    return {...feature, geometry: transformGeometry(feature.geometry, await converterFor(feature))};
+    const geometry = await toWgs84(feature, feature.geometry);
+    return geometry === feature.geometry ? feature : {...feature, geometry};
   };
 
   if (data.type === 'FeatureCollection') {

@@ -422,6 +422,77 @@ describe('transformFeatureCollection', () => {
     });
   });
 
+  describe('CRS declared on the features', () => {
+    it('keeps a feature that declares CRS84 where it is, inside an EPSG:27700 collection', async () => {
+      vi.stubGlobal('fetch', vi.fn());
+      const { instance, converter } = shiftingProj4();
+      const collection = {
+        type: 'FeatureCollection',
+        coordRefSys: 'http://www.opengis.net/def/crs/EPSG/0/27700',
+        features: [
+          {
+            type: 'Feature',
+            coordRefSys: 'http://www.opengis.net/def/crs/OGC/0/CRS84',
+            properties: {},
+            place: { type: 'Point', coordinates: [-1.6930015, 60.3216821] },
+            geometry: null,
+          },
+        ],
+      };
+
+      const result = await transformFeatureCollection(collection, { epsgCode: 27700 }, instance);
+
+      expect(result.features[0].geometry).toEqual({ type: 'Point', coordinates: [-1.6930015, 60.3216821] });
+      expect(converter.forward).not.toHaveBeenCalled();
+      expect(instance).not.toHaveBeenCalled();
+    });
+
+    it('reprojects a feature that declares EPSG:27700 in a collection that declares no CRS', async () => {
+      vi.stubGlobal('fetch', vi.fn());
+      const { instance } = shiftingProj4();
+      const collection = {
+        type: 'FeatureCollection',
+        features: [
+          {
+            type: 'Feature',
+            coordRefSys: 'http://www.opengis.net/def/crs/EPSG/0/27700',
+            properties: {},
+            place: { type: 'Point', coordinates: [417057.93, 1159772.2] },
+            geometry: null,
+          },
+        ],
+      };
+
+      const result = await transformFeatureCollection(collection, null, instance);
+
+      expect(result.features[0].geometry.coordinates).toEqual([417057.93 + 1, 1159772.2 + 1]);
+      expect(instance).toHaveBeenCalledWith('EPSG:27700', 'WGS84');
+    });
+
+    it('passes data with no CRS anywhere through without needing proj4', async () => {
+      const result = await transformFeatureCollection(vanillaGeoJSON, null, undefined);
+
+      expect(result.features[0]).toBe(vanillaGeoJSON.features[0]);
+    });
+
+    it('requires proj4 only once a feature actually has to be reprojected', async () => {
+      const collection = {
+        type: 'FeatureCollection',
+        features: [
+          {
+            type: 'Feature',
+            coordRefSys: 'http://www.opengis.net/def/crs/EPSG/0/27700',
+            properties: {},
+            place: { type: 'Point', coordinates: [417057.93, 1159772.2] },
+            geometry: null,
+          },
+        ],
+      };
+
+      await expect(transformFeatureCollection(collection, null, undefined)).rejects.toThrow(/proj4js is required/);
+    });
+  });
+
   describe('with real proj4: EPSG:27700 place and WGS84 geometry of the same feature match', () => {
     const [fixture] = jsonfgUriCollection.features;
 
