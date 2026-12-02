@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>JSON-LD UI Utils — JSON-FG place vs geometry</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <style>
+    body { margin: 0; font-family: sans-serif; display: flex; height: 100vh; }
+    #map { flex: 1; }
+    #panel { width: 460px; overflow: auto; padding: 12px; box-sizing: border-box; font-size: 14px; }
+    table { border-collapse: collapse; width: 100%; }
+    td, th { border-bottom: 1px solid #ddd; padding: 6px 4px; text-align: left; vertical-align: top; }
+    .ok { color: #1a7f37; font-weight: bold; }
+    .bad { color: #cf222e; font-weight: bold; }
+    button { cursor: pointer; }
+    code { font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div id="panel">
+    <h3>JSON-FG: coordRefSys applies to place, not geometry</h3>
+    <p>Each case should land within a few metres of its expected WGS84 position.
+      Before the fix, the cases with both <code>place</code> and <code>geometry</code>
+      end up near 0°N, 7°W.</p>
+    <table>
+      <thead><tr><th>Case</th><th>Drawn at (lon, lat)</th><th>Off by</th><th></th></tr></thead>
+      <tbody id="results"></tbody>
+    </table>
+  </div>
+  <div id="map"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script type="module">
+    // Served by Vite straight from source, so no build is needed.
+    import {createJsonLDGeoJSONLayer} from '../src/leaflet.ts';
+    import proj4 from 'proj4';
+
+    // epsg.io's default EPSG:27700 definition needs the OSTN15 grid file
+    // (+nadgrids=uk_os_OSTN15_NTv2_OSGBtoETRS.tif), which proj4js cannot load here,
+    // so every reprojected point becomes NaN. Registering the Helmert variant
+    // (https://epsg.io/27700-1314.proj4) up front means epsg.io is not asked at all.
+    // Comment this out to see the NaN problem.
+    proj4.defs('EPSG:27700',
+      '+proj=tmerc +lat_0=49 +lon_0=-2 +k=0.9996012717 +x_0=400000 +y_0=-100000 +ellps=airy ' +
+      '+towgs84=446.448,-125.157,542.06,0.15,0.247,0.842,-20.489 +units=m +no_defs');
+
+    const BNG = 'http://www.opengis.net/def/crs/EPSG/0/27700';
+    const shetland = [-1.6930015, 60.3216821];
+
+    const feature = (name, extra) => ({type: 'Feature', properties: {name}, ...extra});
+
+    const cases = [
+      {
+        label: 'EPSG:27700 Feature, place + geometry',
+        expected: shetland,
+        data: feature('place + geometry', {
+          coordRefSys: BNG,
+          place: {type: 'Point', coordinates: [417057.93, 1159772.2]},
+          geometry: {type: 'Point', coordinates: shetland},
+        }),
+      },
+      {
+        label: 'EPSG:27700 collection, place + geometry',
+        expected: shetland,
+        data: {
+          type: 'FeatureCollection', coordRefSys: BNG,
+          features: [feature('place + geometry', {
+            place: {type: 'Point', coordinates: [417057.93, 1159772.2]},
+            geometry: {type: 'Point', coordinates: shetland},
+          })],
+        },
+      },
+      {
+        label: 'EPSG:27700 collection, place only',
+        expected: shetland,
+        data: {
+          type: 'FeatureCollection', coordRefSys: BNG,
+          features: [feature('place only', {
+            place: {type: 'Point', coordinates: [417057.93, 1159772.2]},
+            geometry: null,
+          })],
+        },
+      },
+      {
+        label: 'EPSG:27700 collection, geometry only (lenient)',
+        expected: shetland,
+        data: {
+          type: 'FeatureCollection', coordRefSys: BNG,
+          features: [feature('geometry only', {
+            geometry: {type: 'Point', coordinates: [417057.93, 1159772.2]},
+          })],
+        },
+      },
+    ];
+
+    const map = L.map('map').setView([50, 8], 4);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+      maxZoom: 19,
+    }).addTo(map);
+
+    const results = document.getElementById('results');
+    const allBounds = L.latLngBounds([]);
+
+    // LADM parcel: place in EPSG:3765 plus a WGS84 geometry, so geometry is drawn as is.
+    const url = 'https://svranic.github.io/ladm-schemas/build/tests/ladm/spatial-unit/spatial-unit/example_1_1.json';
+    const geojson = await (await fetch(url)).json();
+    const parcel = await createJsonLDGeoJSONLayer(L, geojson, {
+      ldContext: 'https://svranic.github.io/ladm-schemas/build/annotated/ladm/spatial-unit/spatial-unit/context.jsonld',
+    });
+    parcel.addTo(map);
+    allBounds.extend(parcel.getBounds());
+    {
+      const row = results.insertRow();
+      row.insertCell().textContent = 'LADM parcel example_1_1 (EPSG:3765)';
+      row.insertCell().textContent = parcel.getBounds().getCenter().toString();
+      row.insertCell();
+      const btn = document.createElement('button');
+      btn.textContent = 'Zoom';
+      btn.onclick = () => map.fitBounds(parcel.getBounds());
+      row.insertCell().appendChild(btn);
+    }
+
+    for (const c of cases) {
+      const row = results.insertRow();
+      row.insertCell().textContent = c.label;
+      try {
+        const layer = await createJsonLDGeoJSONLayer(L, c.data);
+        layer.addTo(map);
+        const marker = layer.getLayers()[0];
+        const drawn = marker.getLatLng();
+        const expected = L.latLng(c.expected[1], c.expected[0]);
+        const metres = map.distance(drawn, expected);
+        allBounds.extend(drawn).extend(expected);
+
+        row.insertCell().textContent = `${drawn.lng.toFixed(5)}, ${drawn.lat.toFixed(5)}`;
+        const off = row.insertCell();
+        off.textContent = metres < 1000 ? `${metres.toFixed(2)} m` : `${(metres / 1000).toFixed(0)} km`;
+        off.className = metres < 10 ? 'ok' : 'bad';
+        const btn = document.createElement('button');
+        btn.textContent = 'Zoom';
+        btn.onclick = () => map.setView(drawn, 16);
+        row.insertCell().appendChild(btn);
+      } catch (err) {
+        const cell = row.insertCell();
+        cell.colSpan = 3;
+        cell.className = 'bad';
+        cell.textContent = String(err);
+        console.error(c.label, err);
+      }
+    }
+
+    if (allBounds.isValid()) map.fitBounds(allBounds, {padding: [40, 40]});
+  </script>
+</body>
+</html>
