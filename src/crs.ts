@@ -168,25 +168,61 @@ function transformGeometry(geometry: any, converter: any): any {
   }
 }
 
+/** Geometry types that GeoJSON (and therefore Leaflet) can draw. */
+const GEOJSON_GEOMETRY_TYPES = new Set([
+  'Point', 'MultiPoint', 'LineString', 'MultiLineString',
+  'Polygon', 'MultiPolygon', 'GeometryCollection',
+]);
+
 /**
- * Deep-clones and transforms all geometries in a FeatureCollection or Feature
- * from the given CRS to WGS84. Per the JSON-FG scoping rules, individual features
- * may carry their own `coordRefSys` that overrides the collection-level one.
+ * Produces WGS84 `geometry` for every feature of a FeatureCollection or Feature,
+ * ready to be drawn. In JSON-FG, `coordRefSys` declares the CRS of `place`, while
+ * `geometry` is always WGS84 (RFC 7946). Per feature:
+ *
+ *   - `place` and `geometry` both present: `geometry` is already WGS84 and is kept as is.
+ *   - `place` present, `geometry` null/absent: `place` is reprojected into `geometry`
+ *     (only when `place` is a GeoJSON geometry type, e.g. not a `Polyhedron`).
+ *   - `geometry` only: `geometry` is reprojected from the detected CRS. JSON-FG does not
+ *     allow this, but it is accepted leniently for data that misuses `coordRefSys`.
+ *
+ * Per the JSON-FG scoping rules, individual features may carry their own `coordRefSys`
+ * that overrides the collection-level one. `place` is never modified.
  */
 export async function transformFeatureCollection(
   data: any,
   collectionCrs: CrsInfo,
   proj4Instance: any,
 ): Promise<any> {
-  const collectionConverter = await getProjectionConverter(collectionCrs, proj4Instance);
+  // Created on first use, so that a collection whose geometries are all WGS84
+  // already does not trigger a projection lookup (and possibly an epsg.io fetch).
+  let collectionConverter: Promise<any> | undefined;
+
+  const converterFor = (feature: any): Promise<any> => {
+    const featureCrs = detectCrs(feature);
+    if (featureCrs !== null && featureCrs.epsgCode !== collectionCrs.epsgCode) {
+      return getProjectionConverter(featureCrs, proj4Instance);
+    }
+    collectionConverter ??= getProjectionConverter(collectionCrs, proj4Instance);
+    return collectionConverter;
+  };
 
   const transformFeature = async (feature: any): Promise<any> => {
-    const featureCrs = detectCrs(feature);
-    let converter = collectionConverter;
-    if (featureCrs !== null && featureCrs.epsgCode !== collectionCrs.epsgCode) {
-      converter = await getProjectionConverter(featureCrs, proj4Instance);
+    const hasPlace = feature.place != null;
+    const hasGeometry = feature.geometry != null;
+
+    if (hasPlace && hasGeometry) {
+      return feature;
     }
-    return {...feature, geometry: transformGeometry(feature.geometry, converter)};
+    if (hasPlace) {
+      if (!GEOJSON_GEOMETRY_TYPES.has(feature.place.type)) {
+        return feature;
+      }
+      return {...feature, geometry: transformGeometry(feature.place, await converterFor(feature))};
+    }
+    if (!hasGeometry) {
+      return feature;
+    }
+    return {...feature, geometry: transformGeometry(feature.geometry, await converterFor(feature))};
   };
 
   if (data.type === 'FeatureCollection') {

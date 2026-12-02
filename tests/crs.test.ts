@@ -1,5 +1,22 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import proj4 from 'proj4';
 import { detectCrs, getProjectionConverter, transformFeatureCollection } from '../src/crs.js';
+
+/**
+ * British National Grid with the 7-parameter Helmert shift to WGS84 (https://epsg.io/27700-1314.proj4).
+ * The URI 'http://www.opengis.net/def/crs/EPSG/0/27700' only names the CRS; real proj4 needs this
+ * definition to compute anything. epsg.io's default 27700 definition uses an OSTN15 grid file that
+ * proj4js cannot load, and tests must not depend on the network anyway.
+ */
+const EPSG_27700_PROJ4 =
+  '+proj=tmerc +lat_0=49 +lon_0=-2 +k=0.9996012717 +x_0=400000 +y_0=-100000 +ellps=airy ' +
+  '+towgs84=446.448,-125.157,542.06,0.15,0.247,0.842,-20.489 +units=m +no_defs';
+
+/**
+ * About 1 m in latitude. The fixture's place and geometry agree to within millimetres
+ * under the definition above; a CRS mix-up would be off by degrees.
+ */
+const WGS84_TOLERANCE_DEG = 1e-5;
 
 // ─── fixtures ────────────────────────────────────────────────────────────────
 
@@ -257,21 +274,184 @@ describe('transformFeatureCollection', () => {
     vi.unstubAllGlobals();
   });
 
-  it('transforms all features using the collection-level CRS (EPSG:27700, OOTB)', async () => {
-    vi.stubGlobal('fetch', vi.fn());
-
-    // Simulate a converter that shifts x by +1 so we can verify it was applied
+  /** A proj4 stand-in whose converter shifts x and y by +1, so its use is visible. */
+  function shiftingProj4() {
     const converter = { forward: vi.fn((coords: number[]) => [coords[0] + 1, coords[1] + 1]) };
     const instance = vi.fn().mockReturnValue(converter) as any;
     instance.defs = vi.fn().mockReturnValue('+proj=tmerc'); // already registered
+    return { instance, converter };
+  }
 
-    const result = await transformFeatureCollection(jsonfgUriCollection, { epsgCode: 27700 }, instance);
+  describe('place and geometry both present', () => {
+    it('keeps the WGS84 geometry as is and does not look up the projection', async () => {
+      vi.stubGlobal('fetch', vi.fn());
+      const { instance, converter } = shiftingProj4();
 
-    expect(result.type).toBe('FeatureCollection');
-    expect(result.features).toHaveLength(1);
-    // The geometry coordinates should have been shifted by the mock converter
-    expect(result.features[0].geometry.coordinates).toEqual([-1.6930015 + 1, 60.3216821 + 1]);
-    expect(fetch).not.toHaveBeenCalled();
+      const result = await transformFeatureCollection(jsonfgUriCollection, { epsgCode: 27700 }, instance);
+
+      expect(result.type).toBe('FeatureCollection');
+      expect(result.features).toHaveLength(1);
+      expect(result.features[0].geometry).toEqual({ type: 'Point', coordinates: [-1.6930015, 60.3216821] });
+      expect(result.features[0].place).toEqual({ type: 'Point', coordinates: [417057.93, 1159772.2] });
+      expect(converter.forward).not.toHaveBeenCalled();
+      expect(instance).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it('keeps the geometry of a single Feature with a feature-level coordRefSys', async () => {
+      vi.stubGlobal('fetch', vi.fn());
+      const { instance, converter } = shiftingProj4();
+      const feature = {
+        type: 'Feature',
+        coordRefSys: 'http://www.opengis.net/def/crs/EPSG/0/27700',
+        place: { type: 'Point', coordinates: [417057.93, 1159772.2] },
+        geometry: { type: 'Point', coordinates: [-1.6930015, 60.3216821] },
+        properties: {},
+      };
+
+      const result = await transformFeatureCollection(feature, { epsgCode: 27700 }, instance);
+
+      expect(result.geometry.coordinates).toEqual([-1.6930015, 60.3216821]);
+      expect(converter.forward).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('place present, geometry null or absent', () => {
+    it('reprojects place into geometry and leaves place untouched', async () => {
+      vi.stubGlobal('fetch', vi.fn());
+      const { instance } = shiftingProj4();
+      const collection = {
+        type: 'FeatureCollection',
+        coordRefSys: 'http://www.opengis.net/def/crs/EPSG/0/27700',
+        features: [
+          {
+            type: 'Feature',
+            properties: {},
+            place: { type: 'Point', coordinates: [417057.93, 1159772.2] },
+            geometry: null,
+          },
+          {
+            type: 'Feature',
+            properties: {},
+            place: { type: 'LineString', coordinates: [[417057.93, 1159772.2], [447500.0, 1141300.0]] },
+          },
+        ],
+      };
+
+      const result = await transformFeatureCollection(collection, { epsgCode: 27700 }, instance);
+
+      expect(result.features[0].geometry).toEqual({
+        type: 'Point',
+        coordinates: [417057.93 + 1, 1159772.2 + 1],
+      });
+      expect(result.features[0].place).toEqual({ type: 'Point', coordinates: [417057.93, 1159772.2] });
+      expect(result.features[1].geometry).toEqual({
+        type: 'LineString',
+        coordinates: [[417057.93 + 1, 1159772.2 + 1], [447500.0 + 1, 1141300.0 + 1]],
+      });
+    });
+
+    it('uses the feature-level coordRefSys for place when it overrides the collection one', async () => {
+      vi.stubGlobal('fetch', vi.fn());
+      const collectionConverter = { forward: vi.fn((c: number[]) => [c[0] + 1, c[1] + 1]) };
+      const featureConverter = { forward: vi.fn((c: number[]) => [c[0] + 100, c[1] + 100]) };
+      const instance = vi.fn((from: string) =>
+        from === 'EPSG:27700' ? featureConverter : collectionConverter
+      ) as any;
+      instance.defs = vi.fn().mockReturnValue('+proj=tmerc');
+      // The collection declares a different CRS; the feature's own EPSG:27700 must win.
+      const collection = {
+        type: 'FeatureCollection',
+        coordRefSys: 'http://www.opengis.net/def/crs/EPSG/0/3857',
+        features: [
+          {
+            type: 'Feature',
+            coordRefSys: 'http://www.opengis.net/def/crs/EPSG/0/27700',
+            properties: {},
+            place: { type: 'Point', coordinates: [417057.93, 1159772.2] },
+            geometry: null,
+          },
+        ],
+      };
+
+      const result = await transformFeatureCollection(collection, { epsgCode: 3857 }, instance);
+
+      expect(result.features[0].geometry.coordinates).toEqual([417057.93 + 100, 1159772.2 + 100]);
+      expect(collectionConverter.forward).not.toHaveBeenCalled();
+    });
+
+    it('leaves geometry null when place is not a GeoJSON geometry type (e.g. Polyhedron)', async () => {
+      vi.stubGlobal('fetch', vi.fn());
+      const { instance, converter } = shiftingProj4();
+      const feature = {
+        type: 'Feature',
+        properties: {},
+        place: {
+          type: 'Polyhedron',
+          coordinates: [[[
+            [417057.93, 1159772.2, 0], [417067.93, 1159772.2, 0],
+            [417067.93, 1159782.2, 0], [417057.93, 1159772.2, 0],
+          ]]],
+        },
+        geometry: null,
+      };
+
+      const result = await transformFeatureCollection(feature, { epsgCode: 27700 }, instance);
+
+      expect(result.geometry).toBeNull();
+      expect(converter.forward).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('geometry only (lenient, not allowed by JSON-FG)', () => {
+    it('reprojects geometry from the collection-level CRS', async () => {
+      vi.stubGlobal('fetch', vi.fn());
+      const { instance } = shiftingProj4();
+      const collection = {
+        type: 'FeatureCollection',
+        coordRefSys: 'http://www.opengis.net/def/crs/EPSG/0/27700',
+        features: [
+          { type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [417057.93, 1159772.2] } },
+        ],
+      };
+
+      const result = await transformFeatureCollection(collection, { epsgCode: 27700 }, instance);
+
+      expect(result.features[0].geometry.coordinates).toEqual([417057.93 + 1, 1159772.2 + 1]);
+      expect(fetch).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('with real proj4: EPSG:27700 place and WGS84 geometry of the same feature match', () => {
+    const [fixture] = jsonfgUriCollection.features;
+
+    beforeEach(() => {
+      proj4.defs('EPSG:27700', EPSG_27700_PROJ4);
+    });
+
+    it('the place of the fixture, reprojected to WGS84, matches its geometry', () => {
+      const [lon, lat] = proj4('EPSG:27700', 'WGS84', fixture.place.coordinates);
+      const [expectedLon, expectedLat] = fixture.geometry.coordinates;
+
+      expect(Math.abs(lon - expectedLon)).toBeLessThan(WGS84_TOLERANCE_DEG);
+      expect(Math.abs(lat - expectedLat)).toBeLessThan(WGS84_TOLERANCE_DEG);
+    });
+
+    it('geometry drawn from place alone ends up where the original WGS84 geometry is', async () => {
+      const withoutGeometry = {
+        ...jsonfgUriCollection,
+        features: [{ ...fixture, geometry: null }],
+      };
+
+      const fromPlace = await transformFeatureCollection(withoutGeometry, { epsgCode: 27700 }, proj4);
+      const fromBoth = await transformFeatureCollection(jsonfgUriCollection, { epsgCode: 27700 }, proj4);
+
+      const [lon, lat] = fromPlace.features[0].geometry.coordinates;
+      const [expectedLon, expectedLat] = fromBoth.features[0].geometry.coordinates;
+      expect(fromBoth.features[0].geometry.coordinates).toEqual(fixture.geometry.coordinates);
+      expect(Math.abs(lon - expectedLon)).toBeLessThan(WGS84_TOLERANCE_DEG);
+      expect(Math.abs(lat - expectedLat)).toBeLessThan(WGS84_TOLERANCE_DEG);
+    });
   });
 
   it('transforms features when CRS is unknown (EPSG:2180, fetches from epsg.io)', async () => {
