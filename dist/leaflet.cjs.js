@@ -1025,29 +1025,84 @@ function transformGeometry(geometry, converter) {
             return geometry;
     }
 }
-/**
- * Deep-clones and transforms all geometries in a FeatureCollection or Feature
- * from the given CRS to WGS84. Per the JSON-FG scoping rules, individual features
- * may carry their own `coordRefSys` that overrides the collection-level one.
- */
-async function transformFeatureCollection(data, collectionCrs, proj4Instance) {
-    var _a;
-    const collectionConverter = await getProjectionConverter(collectionCrs, proj4Instance);
-    const transformFeature = async (feature) => {
-        const featureCrs = detectCrs(feature);
-        let converter = collectionConverter;
-        if (featureCrs !== null && featureCrs.epsgCode !== collectionCrs.epsgCode) {
-            converter = await getProjectionConverter(featureCrs, proj4Instance);
+const GEOJSON_GEOMETRY_TYPES = new Set([
+    'Point', 'MultiPoint', 'LineString', 'MultiLineString', 'Polygon', 'MultiPolygon', 'GeometryCollection',
+]);
+function isGeoJsonGeometry(geometry) {
+    return geometry !== null && typeof geometry === 'object' && GEOJSON_GEOMETRY_TYPES.has(geometry.type);
+}
+function parseCrsScope(obj, parent, override) {
+    if (override) {
+        return { geometryCrs: override, placeCrs: override };
+    }
+    let { geometryCrs, placeCrs } = parent;
+    if (obj && typeof obj === 'object') {
+        if ('coordRefSys' in obj) {
+            placeCrs = parseCoordRefSys(obj['coordRefSys']);
         }
-        return { ...feature, geometry: transformGeometry(feature.geometry, converter) };
+        if ('crs' in obj) {
+            geometryCrs = parseLegacyCrs(obj['crs']);
+        }
+    }
+    return { geometryCrs, placeCrs };
+}
+/**
+ * Returns a copy of a FeatureCollection or Feature whose `geometry` members are all in WGS84,
+ * ready for a plain GeoJSON renderer:
+ *
+ * - `geometry` is reprojected only when a legacy `crs` (or the `override`) says it is not WGS84.
+ * - JSON-FG features keep their `geometry` (WGS84 by definition). When it is null, `place` is
+ *   used instead (reprojected from `coordRefSys` if needed), as long as it is a GeoJSON geometry
+ *   type (and not, e.g., a JSON-FG Polyhedron).
+ *
+ * proj4 (and, for unknown CRSs, epsg.io) are only used when a transformation is actually needed.
+ */
+async function toWGS84(data, options = {}) {
+    var _a, _b;
+    const override = (_a = options.override) !== null && _a !== void 0 ? _a : null;
+    const converters = new Map();
+    const sourceCrs = new Map();
+    const transform = async (geometry, crs) => {
+        if (crs === null) {
+            return geometry;
+        }
+        if (!options.proj4) {
+            throw new Error('proj4js is required for CRS transformation — include it via <script src="..."> or install it as a dependency');
+        }
+        let converter = converters.get(crs.epsgCode);
+        if (!converter) {
+            converter = getProjectionConverter(crs, options.proj4);
+            converters.set(crs.epsgCode, converter);
+        }
+        const result = transformGeometry(geometry, await converter);
+        sourceCrs.set(crs.epsgCode, crs);
+        return result;
     };
-    if (data.type === 'FeatureCollection') {
-        return { ...data, features: await Promise.all(((_a = data.features) !== null && _a !== void 0 ? _a : []).map(transformFeature)) };
+    const transformFeature = async (feature, parentScope) => {
+        if (!feature || typeof feature !== 'object') {
+            return feature;
+        }
+        const scope = parseCrsScope(feature, parentScope, override);
+        if (feature.geometry != null) {
+            return { ...feature, geometry: await transform(feature.geometry, scope.geometryCrs) };
+        }
+        if (isGeoJsonGeometry(feature.place)) {
+            return { ...feature, geometry: await transform(feature.place, scope.placeCrs) };
+        }
+        return feature;
+    };
+    const rootScope = parseCrsScope(data, { geometryCrs: null, placeCrs: null }, override);
+    let result = data;
+    if ((data === null || data === void 0 ? void 0 : data.type) === 'FeatureCollection') {
+        result = {
+            ...data,
+            features: await Promise.all(((_b = data.features) !== null && _b !== void 0 ? _b : []).map((f) => transformFeature(f, rootScope))),
+        };
     }
-    if (data.type === 'Feature') {
-        return transformFeature(data);
+    else if ((data === null || data === void 0 ? void 0 : data.type) === 'Feature') {
+        result = await transformFeature(data, { geometryCrs: null, placeCrs: null });
     }
-    return data;
+    return { data: result, sourceCrs: [...sourceCrs.values()] };
 }
 
 const POPUP_CLASS = 'jsonld-ui-popup';
@@ -1186,19 +1241,15 @@ function recenterOnResize(popup) {
 }
 async function createJsonLDGeoJSONLayer(L, data, options = {}) {
     const { ldContext, popupOptions = {}, augmentOptions = {}, baseUrl, maxDepth, maxElements, onEachFeature: userOnEachFeature, coordRefSys: coordRefSysOverride, proj4: proj4Override, crsAttribution = true, ...geoJSONOptions } = options;
-    let geoData = data;
-    const crsInfo = coordRefSysOverride
+    const override = coordRefSysOverride
         ? detectCrs({ coordRefSys: coordRefSysOverride })
-        : detectCrs(data);
-    if (crsInfo !== null) {
-        const proj4Instance = proj4Override !== null && proj4Override !== void 0 ? proj4Override : proj4Lib;
-        if (!proj4Instance) {
-            throw new Error('proj4js is required for CRS transformation — include it via <script src="..."> or install it as a dependency');
-        }
-        geoData = await transformFeatureCollection(data, crsInfo, proj4Instance);
-    }
-    const crsAttributionText = crsAttribution && crsInfo !== null
-        ? `Original CRS: EPSG:${crsInfo.epsgCode}`
+        : null;
+    const { data: geoData, sourceCrs } = await toWGS84(data, {
+        override,
+        proj4: proj4Override !== null && proj4Override !== void 0 ? proj4Override : proj4Lib,
+    });
+    const crsAttributionText = crsAttribution && sourceCrs.length
+        ? `Original CRS: ${sourceCrs.map(c => `EPSG:${c.epsgCode}`).join(', ')}`
         : null;
     const mergedAttribution = [geoJSONOptions.attribution, crsAttributionText]
         .filter(Boolean)

@@ -17,9 +17,24 @@ export declare function detectCrs(data: unknown): CrsInfo | null;
  * Fetches the projection definition from epsg.io if not already registered.
  */
 export declare function getProjectionConverter(crsInfo: CrsInfo, proj4Instance: any): Promise<any>;
+export interface WGS84Result {
+    /** The input data with every feature's `geometry` in WGS84 */
+    data: any;
+    /** The CRSs that were transformed from (empty if no transformation took place) */
+    sourceCrs: CrsInfo[];
+}
 /**
- * Deep-clones and transforms all geometries in a FeatureCollection or Feature
- * from the given CRS to WGS84. Per the JSON-FG scoping rules, individual features
- * may carry their own `coordRefSys` that overrides the collection-level one.
+ * Returns a copy of a FeatureCollection or Feature whose `geometry` members are all in WGS84,
+ * ready for a plain GeoJSON renderer:
+ *
+ * - `geometry` is reprojected only when a legacy `crs` (or the `override`) says it is not WGS84.
+ * - JSON-FG features keep their `geometry` (WGS84 by definition). When it is null, `place` is
+ *   used instead (reprojected from `coordRefSys` if needed), as long as it is a GeoJSON geometry
+ *   type (and not, e.g., a JSON-FG Polyhedron).
+ *
+ * proj4 (and, for unknown CRSs, epsg.io) are only used when a transformation is actually needed.
  */
-export declare function transformFeatureCollection(data: any, collectionCrs: CrsInfo, proj4Instance: any): Promise<any>;
+export declare function toWGS84(data: any, options?: {
+    override?: CrsInfo | null;
+    proj4?: any;
+}): Promise<WGS84Result>;
