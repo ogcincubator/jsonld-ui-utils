@@ -260,7 +260,10 @@ const layer = await createJsonLDGeoJSONLayer(L, data, {
 });
 ```
 
-Per the JSON-FG scoping rules, a `coordRefSys` on an individual feature overrides the collection-level value for that feature's geometry.
+Which coordinates are transformed depends on where the CRS comes from:
+
+- **JSON-FG `coordRefSys`** applies to `place` only: per JSON-FG, `geometry` is always WGS84 and is rendered as is. When a feature's `geometry` is null, its `place` is rendered instead, transformed from the `coordRefSys` (only when `place` is a GeoJSON geometry type; e.g. Polyhedron is not rendered). A `coordRefSys` on an individual feature overrides the collection-level value, and is honored even if the collection has none.
+- **Legacy GeoJSON `crs`** and the explicit `coordRefSys` option apply to `geometry`.
 
 > **Note:** Coordinate epochs (present on some dynamic CRS references) are not supported by proj4js and are silently ignored with a console warning.
 

@@ -1,6 +1,6 @@
 import {createPropertiesTable, augment, AugmentOptions} from './augment';
 import {loadContext, type Context, type ContextObject} from './jsonld';
-import {detectCrs, transformFeatureCollection} from './crs';
+import {detectCrs, toWGS84} from './crs';
 import proj4Lib from 'proj4';
 
 export interface JsonLDGeoJSONOptions {
@@ -177,24 +177,17 @@ export async function createJsonLDGeoJSONLayer(L: any, data: any, options: JsonL
     ...geoJSONOptions
   } = options;
 
-  let geoData = data;
-  const crsInfo = coordRefSysOverride
+  const override = coordRefSysOverride
     ? detectCrs({coordRefSys: coordRefSysOverride})
-    : detectCrs(data);
-
-  if (crsInfo !== null) {
-    const proj4Instance = proj4Override ?? proj4Lib;
-    if (!proj4Instance) {
-      throw new Error(
-        'proj4js is required for CRS transformation — include it via <script src="..."> or install it as a dependency'
-      );
-    }
-    geoData = await transformFeatureCollection(data, crsInfo, proj4Instance);
-  }
+    : null;
+  const {data: geoData, sourceCrs} = await toWGS84(data, {
+    override,
+    proj4: proj4Override ?? proj4Lib,
+  });
 
   const crsAttributionText =
-    crsAttribution && crsInfo !== null
-      ? `Original CRS: EPSG:${crsInfo.epsgCode}`
+    crsAttribution && sourceCrs.length
+      ? `Original CRS: ${sourceCrs.map(c => `EPSG:${c.epsgCode}`).join(', ')}`
       : null;
 
   const mergedAttribution = [geoJSONOptions.attribution, crsAttributionText]
